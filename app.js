@@ -494,7 +494,10 @@ function localDe(p) {
     const c = b ? [b[2], b[3]] : CIDADES_MS[p.cidade];
     return { cidade: p.cidade, bairro: (p.bairro || '').trim() || 'Bairro não informado', lat: c[0] + j(7), lng: c[1] + j(13) };
   }
-  return { cidade: 'Local não informado', bairro: '', lat: null, lng: null };
+  if (p.id > 1013) return { cidade: 'Local não informado', bairro: '', lat: null, lng: null };
+  /* só os 13 clientes de exemplo (1001 a 1013) têm bairro ilustrativo */
+  const b = BAIRROS_MS[p.id % BAIRROS_MS.length];
+  return { cidade: b[0], bairro: b[1], lat: b[2] + j(7), lng: b[3] + j(13) };
 }
 const statusOp = p => p.fase >= 7 ? 'Contratado' : p.fase >= 3 ? 'Aprovado' : 'Em análise';
 const milhar = v => v >= 1e6 ? 'R$ ' + (v / 1e6).toFixed(1).replace('.', ',') + ' mi' : 'R$ ' + Math.round(v / 1000) + ' mil';
