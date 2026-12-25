@@ -58,8 +58,7 @@ function logo(alt = 34, claro = false) {
 
 /* ---------- base e sessão: banco Supabase (login de verdade, regras de acesso dentro do banco) ---------- */
 const SB = supabase.createClient('https://afxlcywkhxfcfisnljqt.supabase.co', 'sb_publishable_rtoSmerK4LayE8kCrEaAGg_7Pb99Qvv', { auth: { persistSession: true, storageKey: 'imov365_corretor_auth' } });
-const COLS = ['config', 'leads', 'conversas', 'propostas', 'empreendimentos', 'campanhas'];
-const TIPOS_SEQ = ['processo', 'lead', 'conversa', 'imovel', 'proposta', 'campanha'];
+const TIPOS_SEQ = ['processo', 'imovel', 'proposta'];
 let POOL = {}, SNAP = { p: {}, i: {}, c: {} }, _sync = null, _salvando = Promise.resolve();
 function baseVazia() {
   return { versao: 1, config: { escritorio: 'IMOV365 Correspondente', cor: '#f07a28' }, usuarios: [], processos: [], oport: [], leads: [], conversas: [], imoveis: [], propostas: [], empreendimentos: [], campanhas: [], seq: criaSeq() };
@@ -69,7 +68,7 @@ function criaSeq() {
   const o = {};
   TIPOS_SEQ.forEach(t => Object.defineProperty(o, t, {
     enumerable: true,
-    get() { const p = POOL[t]; if (!p || p.prox > p.fim) throw new Error('Sem número reservado. Recarregue a página.'); return p.prox - 1; },
+    get() { const p = POOL[t]; if (!p || p.prox > p.fim) { reserva(t); throw new Error('Sem conexão para gerar o número. Tente de novo em instantes.'); } return p.prox - 1; },
     set(v) { POOL[t].prox = v + 1; if (POOL[t].fim - POOL[t].prox < 2) reserva(t); }
   }));
   return o;
@@ -80,17 +79,23 @@ const linhaProc = p => { const { id, corretor, liberadoPara, interesses, anon, .
 const linhaImv = m => { const { id, corretor, ...dados } = m; return { id, corretor: corretor || '', dados }; };
 function fotografa(lidas) {
   SNAP = { p: {}, i: {}, c: {} };
-  DB.processos.forEach(p => SNAP.p[p.id] = JSON.stringify(linhaProc(p)));
-  DB.imoveis.forEach(m => SNAP.i[m.id] = JSON.stringify(linhaImv(m)));
-  lidas.forEach(k => SNAP.c[k] = JSON.stringify(DB[k]));
+  DB.processos.forEach(p => SNAP.p[p.id] = canon(linhaProc(p)));
+  DB.imoveis.forEach(m => SNAP.i[m.id] = canon(linhaImv(m)));
+  lidas.forEach(k => SNAP.c[k] = canon(DB[k]));
 }
 /* lê do banco só o que este usuário pode ver (o banco filtra pelas regras de acesso) */
-async function carrega() {
-  const { data: { user } } = await SB.auth.getUser();
-  if (!user) throw new Error('sem sessão');
-  const { data: me } = await SB.from('perfis').select('*').eq('id', user.id).maybeSingle();
+async function quemSou() {
+  const { data, error: eu } = await SB.auth.getUser();
+  if (eu && (semRede(eu) || eu.status >= 500)) throw eu;
+  const user = data && data.user; if (!user) throw new Error('sem sessão');
+  const { data: me, error: em } = await SB.from('perfis').select('*').eq('id', user.id).maybeSingle(); if (em) throw em;
   if (!me || !me.ativo) throw new Error('desativado');
   if (!me.admin && me.perfil !== 'imob') throw new Error('outro perfil');
+  return me;
+}
+/* discreto = recarga em segundo plano: desiste se o corretor mexeu em algo no meio e devolve true só se algo mudou */
+async function carrega(discreto) {
+  const rev = _rev, me = await quemSou();
   const rs = await Promise.all([
     SB.from('processos').select('*').order('id'), SB.from('interesses').select('*').order('id'),
     SB.from('imoveis').select('*').order('id'), SB.from('colecoes').select('chave,dados'), SB.from('perfis').select('*').order('nome')]);
@@ -109,39 +114,171 @@ async function carrega() {
     n.oport = data.filter(r => !vistos.has(+r.id)).map(r => ({ id: +r.id, cidade: r.cidade || undefined, bairro: r.bairro || undefined, valorImovel: +r.valor_imovel || 0, financiamento: +r.financiamento || 0,
       fase: +r.fase || 0, modalidade: r.modalidade || '', criado: r.criado || hoje(), entrouFase: r.entrou_fase || hoje(), cliente: '', telefone: '', banco: '', corretor: '', liberadoPara: '', docs: {}, historico: [], anon: true, interesses: ints[r.id] || [] }));
   }
+  if (discreto) {
+    if (!SESS || rev !== _rev || $('.modal-bg') || pendente()) return false;
+    const { seq: a, ...antes } = DB, { seq: b, ...depois } = n; if (igual(antes, depois)) return false;
+  }
   DB = n; fotografa(co.map(r => r.chave));
-  SESS = { id: me.id, email: me.email, nome: me.nome, admin: !!me.admin, perfil: 'imob' };
-  if (!Object.keys(POOL).length) await Promise.all(TIPOS_SEQ.map(t => reserva(t)));
+  SESS = { id: me.id, email: me.email, nome: me.nome, admin: !!me.admin, perfil: 'imob', imobiliaria: me.imobiliaria || '' };
+  await Promise.all(TIPOS_SEQ.filter(t => !POOL[t] || POOL[t].prox > POOL[t].fim).map(t => reserva(t)));
+  return true;
 }
-/* grava no banco só o que mudou (processos, imóveis, listas e as ofertas novas dos corretores) */
-function save() { if (!SESS) return; clearTimeout(_sync); _sync = setTimeout(salvaAgora, 300); }
-function salvaAgora() { clearTimeout(_sync); _sync = null; return (_salvando = _salvando.then(sincroniza).catch(e => toast('Erro ao salvar: ' + e.message))); }
+/* ---------- gravação: nunca manda a cópia inteira por cima da dos outros ----------
+   Cada gravação relê o registro, aplica nele só o que mudou aqui e grava. O que ainda não subiu fica pendente
+   e é tentado de novo quando a internet volta. */
+const canon = v => JSON.stringify(v, (k, x) => x && typeof x === 'object' && !Array.isArray(x) ? Object.keys(x).sort().reduce((o, c) => (o[c] = x[c], o), {}) : x);
+const copia = v => JSON.parse(JSON.stringify(v));
+const igual = (a, b) => canon(a) === canon(b);
+const semRede = e => !!e && (e.name === 'AuthRetryableFetchError' || /failed to fetch|networkerror|load failed|fetch failed|network request/i.test(e.message || String(e)));
+const LISTAS = ['propostas', 'empreendimentos'];
+let _rev = 0, _ultimoErro = '';
+/* base = como foi lido; meu = como está aqui; deles = como está no banco agora */
+function junta(base, meu, deles) {
+  const r = { ...deles };
+  new Set([...Object.keys(base), ...Object.keys(meu)]).forEach(k => {
+    if (igual(base[k], meu[k])) return;
+    if (k === 'historico') { const ja = (deles.historico || []).map(canon); r.historico = (deles.historico || []).concat((meu.historico || []).slice((base.historico || []).length).filter(x => !ja.includes(canon(x)))); }
+    else if (meu[k] === undefined) delete r[k]; else r[k] = meu[k];
+  });
+  return r;
+}
+function juntaLista(k, base, meu, deles, recusas = []) {
+  const r = deles.map(x => ({ ...x }));
+  meu.forEach(m => {
+    const b = base.find(x => x.id === m.id), i = r.findIndex(x => x.id === m.id);
+    if (!b) { if (i < 0) r.push(m); return; }
+    if (i < 0 || igual(b, m)) return;
+    if (k !== 'empreendimentos') { r[i] = junta(b, m, r[i]); return; }
+    const us = { ...r[i].unidades };
+    Object.keys(m.unidades).forEach(c => {
+      if (igual(b.unidades[c], m.unidades[c]) || igual(us[c], m.unidades[c])) return;
+      if (igual(us[c], b.unidades[c])) us[c] = m.unidades[c]; else recusas.push('a unidade ' + c + ' acabou de ser alterada por outra pessoa');
+    });
+    r[i] = { ...r[i], unidades: us };
+  });
+  return r;
+}
+/* troca o conteúdo sem trocar o objeto: quem está com a tela ou o formulário aberto continua com o registro certo */
+function repoe(o, novo, manter = []) { Object.keys(o).forEach(k => { if (!(k in novo) && !manter.includes(k)) delete o[k]; }); Object.assign(o, copia(novo)); }
+function repoeLista(l, nova) { const f = nova.map(n => { const o = l.find(x => x.id === n.id); if (!o) return copia(n); if (!igual(o, n)) repoe(o, n); return o; }); l.splice(0, l.length, ...f); }
+const doProc = r => ({ ...r.dados, id: +r.id, corretor: r.corretor, liberadoPara: r.liberado_para });
+const doImv = r => ({ ...r.dados, id: +r.id, corretor: r.corretor });
+const juntaLinha = (b, m, d) => ({ ...junta({ ...b, dados: 0 }, { ...m, dados: 0 }, { ...d, dados: 0 }), dados: junta(b.dados, m.dados, d.dados) });
+const novasOfertas = () => DB.processos.concat(DB.oport).flatMap(p => (p.interesses || []).filter(i => !i._sid).map(i => [p, i]));
+function pendente() {
+  if (!SESS) return false;
+  return DB.processos.some(p => SNAP.p[p.id] !== canon(linhaProc(p))) || DB.imoveis.some(m => SNAP.i[m.id] !== canon(linhaImv(m)))
+    || Object.keys(SNAP.i).some(id => !DB.imoveis.some(m => String(m.id) === id)) || LISTAS.some(k => SNAP.c[k] && SNAP.c[k] !== canon(DB[k])) || novasOfertas().length > 0;
+}
+function save() { if (!SESS) return; _rev++; clearTimeout(_sync); _sync = setTimeout(salvaAgora, 300); }
+/* devolve true (gravou), false (o servidor recusou e a alteração foi desfeita) ou null (sem internet, fica pendente) */
+function salvaAgora() {
+  clearTimeout(_sync); _sync = null;
+  return (_salvando = _salvando.then(sincroniza).catch(e => { if (semRede(e)) { avisoRede(true); return null; } toast('Erro ao salvar: ' + e.message); return false; }));
+}
+const falha = (m, sess) => Object.assign(new Error(m), { recusa: true, sess });
+const checa = r => { if (r.error) throw semRede(r.error) ? r.error : falha(r.error.message, /jwt|permission denied/i.test(r.error.message)); return r.data; };
+/* relê a linha, junta e grava; "atualizado" garante que ninguém gravou entre a leitura e a gravação */
+async function gravaLinha(tab, id, base, linha, aplica) {
+  for (let n = 0; n < 4; n++) {
+    const meu = copia(linha()), lido = checa(await SB.from(tab).select('*').eq('id', id).maybeSingle());
+    if (!lido) throw falha('esse registro não está mais disponível para você', true);
+    const deles = { id, corretor: lido.corretor || '', dados: lido.dados }; if (tab === 'processos') deles.liberado_para = lido.liberado_para || '';
+    const final = juntaLinha(base, meu, deles), carga = { ...final }; delete carga.id;
+    if (tab === 'processos') carga.atualizado = new Date().toISOString();
+    let q = SB.from(tab).update(carga).eq('id', id);
+    if (tab === 'processos') q = lido.atualizado ? q.eq('atualizado', lido.atualizado) : q.is('atualizado', null);
+    if (checa(await q.select('id')).length) return aplica(meu, final);
+  }
+  throw falha('não foi possível gravar agora, tente de novo', true);
+}
 async function sincroniza() {
-  const erros = [], tarefas = [];
-  const roda = (q, ok) => tarefas.push(Promise.resolve(q).then(({ data, error }) => { if (error) erros.push(error.message); else if (ok) ok(data); }));
-  const vivosP = new Set(), vivosI = new Set();
-  DB.processos.forEach(p => { vivosP.add(String(p.id)); const r = linhaProc(p), t = JSON.stringify(r); if (SNAP.p[p.id] !== t) roda(SB.from('processos').upsert({ ...r, atualizado: new Date().toISOString() }), () => SNAP.p[p.id] = t); });
-  Object.keys(SNAP.p).forEach(id => { if (!vivosP.has(id)) roda(SB.from('processos').delete().eq('id', +id), () => delete SNAP.p[id]); });
-  DB.imoveis.forEach(m => { vivosI.add(String(m.id)); const r = linhaImv(m), t = JSON.stringify(r); if (SNAP.i[m.id] !== t) roda(SB.from('imoveis').upsert(r), () => SNAP.i[m.id] = t); });
-  Object.keys(SNAP.i).forEach(id => { if (!vivosI.has(id)) roda(SB.from('imoveis').delete().eq('id', +id), () => delete SNAP.i[id]); });
-  Object.keys(SNAP.c).forEach(k => { const t = JSON.stringify(DB[k]); if (SNAP.c[k] !== t) roda(SB.from('colecoes').update({ dados: DB[k] }).eq('chave', k), () => SNAP.c[k] = t); });
-  await Promise.all(tarefas);
-  for (const p of DB.processos.concat(DB.oport)) for (const i of p.interesses || []) if (!i._sid) {
-    const { _sid, corretor, ...dados } = i;
-    const { data, error } = await SB.from('interesses').insert({ processo_id: p.id, corretor, dados }).select('id').single();
-    if (error) erros.push(error.message); else i._sid = data.id;
+  if (!SESS) return true;
+  const recusas = []; let rede = false, sess = false;
+  const tenta = async (fn, desfaz) => {
+    try { await fn(); } catch (e) { if (semRede(e)) { rede = true; return; } if (!e.recusa) throw e; recusas.push(e.message); sess = sess || e.sess; desfaz(); }
+  };
+  for (const [lista, tab, linha, volta, sn, manter] of [[DB.processos, 'processos', linhaProc, doProc, SNAP.p, ['interesses']], [DB.imoveis, 'imoveis', linhaImv, doImv, SNAP.i, []]]) {
+    for (const o of lista.slice()) {
+      if (sn[o.id] === canon(linha(o))) continue;
+      const base = sn[o.id] && JSON.parse(sn[o.id]);
+      await tenta(async () => {
+        if (!base) { const r = copia(linha(o)); checa(await SB.from(tab).upsert(tab === 'processos' ? { ...r, atualizado: new Date().toISOString() } : r)); sn[o.id] = canon(r); return; }
+        await gravaLinha(tab, o.id, base, () => linha(o), (meu, final) => { const agora = juntaLinha(meu, copia(linha(o)), final); repoe(o, volta(agora), manter); sn[o.id] = canon(final); });
+      }, () => { if (base) repoe(o, volta(base), manter); else { const i = lista.indexOf(o); if (i >= 0) lista.splice(i, 1); } });
+    }
   }
-  if (erros.length) {
-    toast('O servidor não aceitou a alteração: ' + erros[0]);
-    try { await carrega(); if (!$('.modal-bg')) route(); } catch (e) { }
+  for (const id of Object.keys(SNAP.i)) if (!DB.imoveis.some(m => String(m.id) === id)) {
+    await tenta(async () => { if (!checa(await SB.from('imoveis').delete().eq('id', +id).select('id')).length) throw falha('o imóvel não pôde ser excluído', true); delete SNAP.i[id]; },
+      () => DB.imoveis.push(doImv(JSON.parse(SNAP.i[id]))));
   }
+  for (const k of LISTAS) {
+    if (!SNAP.c[k] || SNAP.c[k] === canon(DB[k])) continue;
+    const base = JSON.parse(SNAP.c[k]);
+    await tenta(async () => {
+      const lido = checa(await SB.from('colecoes').select('dados').eq('chave', k).maybeSingle());
+      if (!lido) throw falha('sem acesso a ' + k, true);
+      const meu = copia(DB[k]), final = juntaLista(k, base, meu, lido.dados, recusas);
+      if (!igual(final, lido.dados) && !checa(await SB.from('colecoes').update({ dados: final }).eq('chave', k).select('chave')).length) throw falha('sem permissão para gravar ' + k, true);
+      const agora = juntaLista(k, meu, copia(DB[k]), final); repoeLista(DB[k], agora); SNAP.c[k] = canon(final);
+    }, () => repoeLista(DB[k], base));
+  }
+  for (const [p, i] of novasOfertas()) {
+    await tenta(async () => {
+      const ja = checa(await SB.from('interesses').select('id').eq('processo_id', p.id).eq('corretor', i.corretor));
+      if (ja.length) { i._sid = ja[0].id; return; }
+      const { _sid, corretor, ...dados } = i;
+      i._sid = checa(await SB.from('interesses').insert({ processo_id: p.id, corretor, dados }).select('id').single()).id;
+    }, () => { p.interesses = p.interesses.filter(x => x !== i); });
+  }
+  avisoRede(rede);
+  if (recusas.length) {
+    if (sess && await sessaoAcabou()) return false;
+    toast('Não foi gravado: ' + recusas[0]); if (!$('.modal-bg')) route(); return false;
+  }
+  return rede ? null : true;
 }
-/* volta para a aba: busca o que os outros mudaram (ofertas novas, liberações) */
-document.addEventListener('visibilitychange', async () => {
-  if (document.hidden || !SESS || _sync || $('.modal-bg')) return;
-  await _salvando; try { await carrega(); if (!$('.modal-bg')) route(); } catch (e) { }
-});
-async function sair() { try { await salvaAgora(); await SB.auth.signOut({ scope: 'local' }); } catch (e) { } SESS = null; DB = baseVazia(); POOL = {}; SNAP = { p: {}, i: {}, c: {} }; if (location.hash === '#/entrar') route(); else go('entrar'); }
+function avisoRede(on) {
+  let a = $('#semrede');
+  if (!on) { if (a) a.remove(); return; }
+  if (!a) { a = document.createElement('div'); a.id = 'semrede'; a.setAttribute('role', 'status'); document.body.appendChild(a); }
+  a.textContent = 'Sem internet. O que você fez ainda não foi salvo, não feche o app.';
+}
+/* ---------- fim de sessão ---------- */
+const FIM = { 'sem sessão': 'Sua sessão terminou. Entre de novo.', desativado: 'Seu acesso está desativado. Fale com o administrador.', 'outro perfil': 'Este app é só para corretores.' };
+async function sessaoAcabou() { try { await quemSou(); return false; } catch (e) { return FIM[e.message] ? (encerra(FIM[e.message]), true) : false; } }
+function encerra(msg) {
+  SB.auth.signOut({ scope: 'local' }).catch(() => { });
+  try { localStorage.removeItem('imov365_corretor_auth'); } catch (e) { }
+  clearTimeout(_sync); _sync = null; SESS = null; DB = baseVazia(); POOL = {}; SNAP = { p: {}, i: {}, c: {} };
+  avisoRede(false); closeModal(); if (location.hash === '#/entrar') route(); else go('entrar');
+  if (msg) toast(msg);
+}
+async function sair() {
+  await salvaAgora();
+  if (!SESS || (pendente() && !confirm('Há alterações que ainda não foram salvas por falta de internet. Sair mesmo assim e perder essas alterações?'))) return;
+  encerra();
+}
+/* volta para a aba ou para a internet: primeiro grava o que está pendente, depois busca o que os outros mudaram */
+let _atualizando = false;
+async function atualiza() {
+  if (document.hidden || !SESS || _atualizando) return;
+  _atualizando = true;
+  try {
+    await salvaAgora();
+    if (!SESS || $('.modal-bg') || pendente() || !await carrega(true)) return;
+    const f = ['#fc', '#fb'].map(s => $(s) && $(s).value), chip = $('#fs .on') && $('#fs .on').dataset.st, y = window.scrollY;
+    route();
+    ['#fc', '#fb'].forEach((s, i) => { const el = $(s); if (el && f[i]) { el.value = f[i]; if (el.selectedIndex < 0) el.value = ''; el.onchange(); } });
+    if (chip) { const c = $(`#fs [data-st="${chip}"]`); if (c) c.click(); }
+    window.scrollTo(0, y);
+  } catch (e) { if (FIM[e.message]) encerra(FIM[e.message]); }
+  finally { _atualizando = false; }
+}
+document.addEventListener('visibilitychange', atualiza);
+window.addEventListener('online', atualiza);
+setInterval(() => { if ($('#semrede') && SESS) salvaAgora(); }, 15000);
+window.addEventListener('beforeunload', e => { if (SESS && pendente()) { e.preventDefault(); e.returnValue = ''; } });
 function aplicaMarca() { document.documentElement.style.setProperty('--accent', DB.config.cor || '#f07a28'); }
 
 /* ---------- regras ---------- */
@@ -154,7 +291,7 @@ function novoProcesso(v) {
   const p = {
     id, cliente: v.cliente, cpf: v.cpf || '', telefone: v.telefone || '', banco: v.banco || 'Caixa', modalidade: v.modalidade || 'MCMV Faixa 2',
     valorImovel: +v.valorImovel || 0, financiamento: +v.financiamento || 0, renda: +v.renda || 0, fase: 0, entrouFase: hoje(),
-    responsavel: v.responsavel || RESPONSAVEIS[id % RESPONSAVEIS.length], corretor: v.corretor || '', imobiliaria: v.corretor ? 'Imobiliária Horizonte' : '',
+    responsavel: v.responsavel || RESPONSAVEIS[id % RESPONSAVEIS.length], corretor: v.corretor || '', imobiliaria: v.corretor === SESS.nome ? SESS.imobiliaria : '',
     empreendimento: v.empreendimento || '', unidade: v.unidade || '', cidade: v.cidade || '', bairro: v.bairro || '', docs, criado: hoje(),
     historico: [{ data: hoje(), txt: v.origem || 'Processo aberto', por: SESS.nome }]
   };
@@ -191,21 +328,24 @@ function campo(f) {
   const v = f.v ?? '';
   const req = f.req ? ' <span class="req">*</span>' : '';
   let inp;
-  if (f.t === 'select') inp = `<select class="inp" name="${f.k}">${f.o.map(o => { const [val, lab] = Array.isArray(o) ? o : [o, o]; return `<option value="${h(val)}" ${String(val) === String(v) ? 'selected' : ''}>${h(lab)}</option>`; }).join('')}</select>`;
-  else if (f.t === 'textarea') inp = `<textarea class="inp" name="${f.k}">${h(v)}</textarea>`;
-  else inp = `<input class="inp" name="${f.k}" type="${f.t || 'text'}" value="${h(v)}" ${f.ph ? `placeholder="${h(f.ph)}"` : ''} ${f.t === 'number' ? 'step="any" min="0"' : ''}>`;
-  return `<div class="field"><label>${h(f.l)}${req}</label>${inp}</div>`;
+  if (f.t === 'select') inp = `<select class="inp" id="f_${f.k}" name="${f.k}">${f.o.map(o => { const [val, lab] = Array.isArray(o) ? o : [o, o]; return `<option value="${h(val)}" ${String(val) === String(v) ? 'selected' : ''}>${h(lab)}</option>`; }).join('')}</select>`;
+  else if (f.t === 'textarea') inp = `<textarea class="inp" id="f_${f.k}" name="${f.k}">${h(v)}</textarea>`;
+  else inp = `<input class="inp" id="f_${f.k}" name="${f.k}" type="${f.t || 'text'}" value="${h(v)}" ${f.ph ? `placeholder="${h(f.ph)}"` : ''} ${f.t === 'number' ? 'step="any" min="0"' : ''}>`;
+  return `<div class="field"><label for="f_${f.k}">${h(f.l)}${req}</label>${inp}</div>`;
 }
 function formModal(titulo, campos, onSave, extra = []) {
   let html = '', buf = [];
   campos.forEach(f => { if (f.half) { buf.push(campo(f)); if (buf.length === 2) { html += `<div class="frow">${buf.join('')}</div>`; buf = []; } } else { if (buf.length) { html += `<div class="frow">${buf.join('')}</div>`; buf = []; } html += campo(f); } });
   if (buf.length) html += `<div class="frow">${buf.join('')}</div>`;
   html += '<div class="erro"></div>';
-  return modal(titulo, html, [...extra, { t: 'Cancelar', cls: 'ghost', fn: closeModal }, { t: 'Salvar', fn: bg => {
-    const v = {}; campos.forEach(f => { const el = $(`[name="${f.k}"]`, bg); v[f.k] = f.t === 'number' ? (el.value === '' ? '' : +el.value) : el.value.trim(); });
+  return modal(titulo, html, [...extra, { t: 'Cancelar', cls: 'ghost', fn: closeModal }, { t: 'Salvar', fn: async bg => {
+    const v = {}, er = $('.erro', bg), bt = $('.mf .btn:last-child', bg); campos.forEach(f => { const el = $(`[name="${f.k}"]`, bg); v[f.k] = f.t === 'number' ? (el.value === '' ? '' : +el.value) : el.value.trim(); });
     const falta = campos.find(f => f.req && (v[f.k] === '' || v[f.k] == null));
-    if (falta) { $('.erro', bg).textContent = 'Preencha: ' + falta.l; return; }
-    if (onSave(v) !== false) closeModal();
+    if (falta) { er.textContent = 'Preencha: ' + falta.l; return; }
+    er.textContent = ''; bt.disabled = true;
+    try { if (await onSave(v) !== false) { if (bg.isConnected) closeModal(); } else if (!er.textContent) er.textContent = 'Não foi gravado. Confira e tente de novo.'; }
+    catch (e) { er.textContent = e.message; }
+    bt.disabled = false;
   } }]);
 }
 
@@ -261,13 +401,13 @@ function telaCadastro() {
     <a href="#/entrar" class="s-voltar">${ic('back')} Voltar para a entrada</a>
     <div class="s-form-card" id="sfc"><h2>Peça o seu acesso de corretor</h2><p class="muted">A equipe do IMOV365 confere o pedido e envia o seu acesso por e-mail ou WhatsApp.</p>
       <form id="fcad" novalidate>
-        <div class="field"><label>Nome completo <span class="req">*</span></label><input class="inp" name="nome" autocomplete="name" maxlength="120"></div>
-        <div class="frow"><div class="field"><label>E-mail <span class="req">*</span></label><input class="inp" name="email" type="email" autocomplete="email" maxlength="160"></div>
-          <div class="field"><label>WhatsApp <span class="req">*</span></label><input class="inp" name="telefone" type="tel" autocomplete="tel" maxlength="30" placeholder="(67) 90000-0000"></div></div>
-        <div class="frow"><div class="field"><label>Imobiliária (se tiver)</label><input class="inp" name="empresa" autocomplete="organization" maxlength="160"></div>
-          <div class="field"><label>CRECI</label><input class="inp" name="documento" maxlength="40"></div></div>
-        <div class="field"><label>Cidade <span class="req">*</span></label><input class="inp" name="cidade" autocomplete="address-level2" maxlength="80" placeholder="Campo Grande, MS"></div>
-        <div class="field"><label>Conte um pouco sobre você (opcional)</label><textarea class="inp" name="mensagem" maxlength="1000" rows="3"></textarea></div>
+        <div class="field"><label for="c_nome">Nome completo <span class="req">*</span></label><input class="inp" id="c_nome" name="nome" autocomplete="name" maxlength="120"></div>
+        <div class="frow"><div class="field"><label for="c_email">E-mail <span class="req">*</span></label><input class="inp" id="c_email" name="email" type="email" autocomplete="email" maxlength="160"></div>
+          <div class="field"><label for="c_telefone">WhatsApp <span class="req">*</span></label><input class="inp" id="c_telefone" name="telefone" type="tel" autocomplete="tel" maxlength="30" placeholder="(67) 90000-0000"></div></div>
+        <div class="frow"><div class="field"><label for="c_empresa">Imobiliária (se tiver)</label><input class="inp" id="c_empresa" name="empresa" autocomplete="organization" maxlength="160"></div>
+          <div class="field"><label for="c_documento">CRECI</label><input class="inp" id="c_documento" name="documento" maxlength="40"></div></div>
+        <div class="field"><label for="c_cidade">Cidade <span class="req">*</span></label><input class="inp" id="c_cidade" name="cidade" autocomplete="address-level2" maxlength="80" placeholder="Campo Grande, MS"></div>
+        <div class="field"><label for="c_mensagem">Conte um pouco sobre você (opcional)</label><textarea class="inp" id="c_mensagem" name="mensagem" maxlength="1000" rows="3"></textarea></div>
         <input class="s-hp" name="site" tabindex="-1" autocomplete="off" aria-hidden="true">
         <label class="s-ok"><input type="checkbox" name="lgpd"> Autorizo o IMOV365 a usar estes dados para analisar o meu cadastro e entrar em contato.</label>
         <div class="erro" id="cerr" role="alert"></div>
@@ -354,8 +494,7 @@ function localDe(p) {
     const c = b ? [b[2], b[3]] : CIDADES_MS[p.cidade];
     return { cidade: p.cidade, bairro: (p.bairro || '').trim() || 'Bairro não informado', lat: c[0] + j(7), lng: c[1] + j(13) };
   }
-  const b = BAIRROS_MS[p.id % BAIRROS_MS.length];
-  return { cidade: b[0], bairro: b[1], lat: b[2] + j(7), lng: b[3] + j(13) };
+  return { cidade: 'Local não informado', bairro: '', lat: null, lng: null };
 }
 const statusOp = p => p.fase >= 7 ? 'Contratado' : p.fase >= 3 ? 'Aprovado' : 'Em análise';
 const milhar = v => v >= 1e6 ? 'R$ ' + (v / 1e6).toFixed(1).replace('.', ',') + ' mi' : 'R$ ' + Math.round(v / 1000) + ' mil';
@@ -368,6 +507,9 @@ function carregaLeaflet() {
     const s = document.createElement('script'); s.src = 'https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'; s.onload = um; s.onerror = erro; document.head.appendChild(s);
   }));
 }
+const meusClientes = () => SESS.admin ? DB.processos.filter(p => p.corretor) : DB.processos.filter(p => liberadoPara(p, SESS.nome));
+/* a lista de propostas é uma só no banco; cada corretor vê e mexe só nas dele */
+const minhasPropostas = () => DB.propostas.filter(p => SESS.admin || p.corretor === SESS.nome);
 function listaReservas(todas) {
   const rows = [];
   DB.empreendimentos.forEach(e => Object.entries(e.unidades).forEach(([cod, u]) => {
@@ -410,11 +552,11 @@ function telaMapa(anonimo) {
       : 'Clientes no mapa com o valor do imóvel que podem comprar. O pino marca o bairro desejado, não o endereço.',
     html: `<div class="mapa-wrap"><div class="mapa-lado">
       <div class="mapa-filtros">
-        <div class="field"><label>Cidade</label><select class="inp" id="fc"><option value="">Todas as cidades</option>${cidades.map(c => `<option>${h(c)}</option>`).join('')}</select></div>
-        <div class="field"><label>Bairro</label><select class="inp" id="fb"></select></div>
+        <div class="field"><label for="fc">Cidade</label><select class="inp" id="fc"><option value="">Todas as cidades</option>${cidades.map(c => `<option>${h(c)}</option>`).join('')}</select></div>
+        <div class="field"><label for="fb">Bairro</label><select class="inp" id="fb"></select></div>
         <div class="mchips" id="fs"><button class="mchip on" data-st="">Todos</button>${sts.map(x => `<button class="mchip" data-st="${x}">${x}</button>`).join('')}${anonimo ? '<button class="mchip" data-st="lib">Liberados para mim</button>' : ''}</div>
       </div>
-      <div class="mapa-cont"><span>${anonimo ? 'Oportunidades anônimas' : 'Oportunidades'}</span><b id="fq">00</b></div>
+      <div class="mapa-cont"><span>${anonimo ? 'Oportunidades anônimas' : 'Oportunidades'}</span><b id="fq">00</b></div><div class="msem" id="msem"></div>
       <div class="mapa-lista" id="fl2"></div></div>
       <div class="mapa-map"><div id="mapa"></div><div class="mapa-aviso" id="mav">Carregando o mapa…</div>
         <div class="mapa-leg">${sts.map(x => `<span><i class="st-${cls(x)}"></i>${x}</span>`).join('')}</div></div></div>`,
@@ -441,8 +583,10 @@ function telaMapa(anonimo) {
         }
         const minha = (p.interesses || []).find(i => i.corretor === eu);
         return minha ? `<div class="mint"><span>${minha.imovel ? `Você ofereceu <b>${resumoImovel(minha.imovel)}</b>. ` : ''}Aguardando o administrador liberar.</span></div>`
+          : x.lat === null ? '<div class="muted">Sem cidade informada, ainda não dá para oferecer imóvel.</div>'
           : `<button class="btn ghost sm" data-int="${p.id}">${ic('home')} Tenho imóvel para este cliente</button>`;
       };
+      const lugar = x => x.lat === null ? 'Local não informado' : h(x.bairro) + ' · ' + h(x.cidade);
       const pop = x => `<div class="mpop">${anonimo ? `<b>${h(x.bairro)} · ${h(x.cidade)}</b>` : `<b>${h(x.p.cliente)}</b><div>${h(x.bairro)} · ${h(x.cidade)}</div>`}
         <div>Imóvel até <b>${brl(x.p.valorImovel)}</b></div><div>Crédito ${brl(x.p.financiamento)}${anonimo ? '' : ' · ' + h(x.p.banco)}</div><div>Situação: ${x.st}</div>
         <div class="mpop-a">${quem(x)}</div>${anonimo ? '' : `<a href="#/app/processo/${x.p.id}">Abrir processo →</a>`}</div>`;
@@ -457,15 +601,16 @@ function telaMapa(anonimo) {
       };
       const desenha = (manter) => {
         const l = filtra(); $('#fq', v).textContent = String(l.length).padStart(2, '0');
-        $('#fl2', v).innerHTML = l.length ? l.map(x => `<div class="mitem" data-id="${x.p.id}"><div class="mtop"><b>${h(x.bairro)} · ${h(x.cidade)}</b>${tg(x.st)}</div>
+        const fora = l.filter(x => x.lat === null).length; $('#msem', v).textContent = fora ? fora + (fora === 1 ? ' cliente sem cidade informada, só na lista' : ' clientes sem cidade informada, só na lista') : '';
+        $('#fl2', v).innerHTML = l.length ? l.map(x => `<div class="mitem" data-id="${x.p.id}"><div class="mtop"><b>${lugar(x)}</b>${tg(x.st)}</div>
           ${anonimo ? `<div class="muted">${h(x.p.modalidade)}</div>` : ''}
           <div class="mval">${milhar(x.p.valorImovel)} <small>imóvel · crédito ${brl(x.p.financiamento)}</small></div>
           <div class="mquem-w">${quem(x)}</div>
-          <div class="macts"><button class="btn ghost sm" data-ver="${x.p.id}">${ic('pin')} Ver no mapa</button>${anonimo ? '' : `<a class="btn ghost sm" href="#/app/processo/${x.p.id}">Abrir processo</a>`}</div></div>`).join('')
+          <div class="macts">${x.lat === null ? '' : `<button class="btn ghost sm" data-ver="${x.p.id}">${ic('pin')} Ver no mapa</button>`}${anonimo ? '' : `<a class="btn ghost sm" href="#/app/processo/${x.p.id}">Abrir processo</a>`}</div></div>`).join('')
           : `<div class="empty">${$('#fs .on', v).dataset.st === 'lib' ? 'Nenhum cliente liberado para você ainda.' : 'Nenhum cliente com esse filtro.'}</div>`;
-        atual = l;
+        atual = l.filter(x => x.lat !== null);
         if (!map) return;
-        if (!manter && l.length) map.fitBounds(L.latLngBounds(l.map(x => [x.lat, x.lng])).pad(.08), { maxZoom: 13, animate: false, padding: innerWidth < 821 ? [24, 24] : [36, 36] });
+        if (!manter && atual.length) map.fitBounds(L.latLngBounds(atual.map(x => [x.lat, x.lng])).pad(.08), { maxZoom: 13, animate: false, padding: innerWidth < 821 ? [24, 24] : [36, 36] });
         pinta();
       };
       /* pinos que se encostariam na tela viram um pino de grupo (quantidade e total); clicar aproxima */
@@ -487,7 +632,7 @@ function telaMapa(anonimo) {
           xs.forEach(x => mks[x.p.id] = { getLatLng: () => L.latLng(x.lat, x.lng) });
         });
       };
-      const depois = (msg) => { save(); if (map) map.closePopup(); desenha(true); toast(msg); };
+      const depois = async (msg) => { save(); if (map) map.closePopup(); const ok = await salvaAgora(); if (document.body.contains(v)) desenha(true); if (ok) toast(msg); return ok; };
       v.addEventListener('click', e => {
         const t = e.target.closest('[data-ver],[data-int],[data-lib],[data-tirar]'); if (!t) return;
         e.preventDefault();
@@ -499,9 +644,10 @@ function telaMapa(anonimo) {
         } else if (t.dataset.int) {
           const p = proc(+t.dataset.int); if (!p || pediu(p)) return;
           if (map) map.closePopup();
-          const x = ps.find(y => y.p.id === p.id), base = imoveisNoBairro(eu, x.cidade, x.bairro);
+          const x = ps.find(y => y.p.id === p.id); if (!x || x.lat === null) return;
+          const base = imoveisNoBairro(eu, x.cidade, x.bairro);
           if (!base.length) return modal('Nenhum imóvel seu neste bairro', `<p>Você não tem imóvel <b>disponível</b> em <b>${h(x.bairro)}, ${h(x.cidade)}</b>, que é onde este cliente procura.</p><p class="muted">Cadastre o imóvel desse bairro na sua carteira e depois volte ao mapa para oferecer.</p>`,
-            [{ t: 'Cancelar', cls: 'ghost', fn: closeModal }, { t: 'Cadastrar imóvel em ' + x.bairro, fn: () => { closeModal(); preImovel = { bairro: x.bairro, cidade: x.cidade, status: 'Disponível', volta: true }; go('app/imoveis'); } }]);
+            [{ t: 'Cancelar', cls: 'ghost', fn: closeModal }, { t: 'Cadastrar imóvel em ' + h(x.bairro), fn: () => { closeModal(); preImovel = { bairro: x.bairro, cidade: x.cidade, status: 'Disponível', volta: true }; go('app/imoveis'); } }]);
           const ord = base.slice().sort((a, b) => (a.valor > p.valorImovel) - (b.valor > p.valorImovel) || Math.abs(a.valor - p.valorImovel) - Math.abs(b.valor - p.valorImovel));
           const lab = m => `${m.titulo} · ${brl(m.valor)}${m.valor > p.valorImovel ? ' (acima do valor do cliente)' : ''}`;
           formModal(`Qual imóvel você tem? Cliente de até ${brl(p.valorImovel)} em ${x.bairro}, ${x.cidade}`, [
@@ -512,7 +658,7 @@ function telaMapa(anonimo) {
             (p.interesses = p.interesses || []).push({ corretor: eu, data: hoje(), imovelId: m.id, obs: vals.obs || '',
               imovel: { titulo: m.titulo, bairro: m.bairro || '', cidade: m.cidade || '', valor: +m.valor || 0, quartos: m.quartos || '', area: m.area || '', status: m.status || '' } });
             p.historico.push({ data: hoje(), txt: 'Corretor ' + eu + ' ofereceu o imóvel ' + m.titulo + ' (' + brl(m.valor) + ') pelo mapa', por: eu });
-            depois('Imóvel enviado ao administrador');
+            return depois('Imóvel enviado ao administrador');
           });
         } else if (t.dataset.tirar && SESS.admin) {
           const p = proc(+t.dataset.tirar); p.historico.push({ data: hoje(), txt: 'Liberação retirada de ' + p.liberadoPara, por: eu }); p.liberadoPara = '';
@@ -574,7 +720,7 @@ const VIEWS = {
     },
     processo(id) {
       const p = proc(id); if (!p) return { t: 'Processo não encontrado', html: '<div class="empty">Processo não encontrado.</div>' };
-      const pend = pendencias(p), late = atrasado(p);
+      const pend = pendencias(p), late = atrasado(p), anota = SESS.admin || (p.corretor === SESS.nome && (!p.liberadoPara || p.liberadoPara === SESS.nome));
       return {
         t: p.cliente, s: `Processo #${p.id} · ${h(p.banco)} · ${h(p.modalidade)}`,
         a: `<a class="btn ghost" href="#/app/clientes">${ic('back')} Voltar</a>`,
@@ -594,11 +740,11 @@ const VIEWS = {
             <div class="card"><div class="head"><h3>Documentos</h3><span class="r muted">${DOCS_PADRAO.length - pend.length}/${DOCS_PADRAO.length}</span></div>
               <div class="checklist">${DOCS_PADRAO.map(d => `<label><input type="checkbox" data-doc="${h(d)}" ${p.docs[d] ? 'checked' : ''} disabled> ${h(d)}</label>`).join('')}</div></div>
           </div>
-          <div class="card mt"><div class="head"><h3>Histórico</h3><button class="btn ghost sm r" id="nota">${ic('plus')} Observação</button></div>
+          <div class="card mt"><div class="head"><h3>Histórico</h3>${anota ? `<button class="btn ghost sm r" id="nota">${ic('plus')} Observação</button>` : ''}</div>
             <ul class="hist">${p.historico.slice().reverse().map(x => `<li>${h(x.txt)}<small>${fdata(x.data)} · ${h(x.por)}</small></li>`).join('')}</ul></div>`,
         after(v) {
           const nt = $('#nota');
-          if (nt) nt.onclick = () => formModal('Nova observação', [{ k: 'txt', l: 'Observação', t: 'textarea', req: true }], vals => { p.historico.push({ data: hoje(), txt: vals.txt, por: SESS.nome }); save(); rerender(); });
+          if (nt) nt.onclick = () => formModal('Nova observação', [{ k: 'txt', l: 'Observação', t: 'textarea', req: true }], async vals => { p.historico.push({ data: hoje(), txt: vals.txt, por: SESS.nome }); save(); if (await salvaAgora() === false) return false; rerender(); });
         }
       };
     },
@@ -623,20 +769,20 @@ const VIEWS = {
   imob: {
     mapa: () => telaMapa(true),
     painel() {
-      const meus = DB.processos.filter(p => p.corretor === SESS.nome), res = listaReservas(false);
+      const meus = meusClientes(), res = listaReservas(false);
       return {
         t: 'Painel', s: `Olá, ${h(SESS.nome.split(' ')[0])}. Acompanhe o crédito dos seus clientes em tempo real.`,
         a: `<button class="btn accent" id="ec">${ic('plus')} Enviar cliente ao correspondente</button>`,
-        html: `<div class="grid g4">${kpi('Clientes em crédito', meus.length, 'processos com você', 'users')}${kpi('Crédito aprovado', meus.filter(p => p.fase >= 3).length, 'já passaram da análise', 'check')}${kpi('Propostas abertas', DB.propostas.filter(p => p.status === 'Enviada').length, '', 'doc')}${kpi('Reservas ativas', res.length, 'unidades segurando', 'key')}</div>
+        html: `<div class="grid g4">${kpi('Clientes em crédito', meus.length, 'processos com você', 'users')}${kpi('Crédito aprovado', meus.filter(p => p.fase >= 3).length, 'já passaram da análise', 'check')}${kpi('Propostas abertas', minhasPropostas().filter(p => p.status === 'Enviada').length, '', 'doc')}${kpi('Reservas ativas', res.length, 'unidades segurando', 'key')}</div>
           <div class="card mt"><div class="head"><h3>Andamento dos meus clientes</h3><a class="r" href="#/app/clientes" style="font-size:13px">Ver todos</a></div>
             <div class="tbl-wrap" style="border:0"><table><tbody>${meus.map(p => `<tr class="click" data-p="${p.id}"><td><b>${h(p.cliente)}</b><br><span class="muted" style="font-size:12px">${h(p.banco)} · ${brl(p.financiamento)}</span></td><td>${tagFase(p)}</td><td style="width:30%">${barra(progresso(p), p.fase >= 6 ? 'var(--ok)' : 'var(--navy2)')}</td><td class="num muted">${progresso(p)}%</td></tr>`).join('') || '<tr><td class="empty">Nenhum cliente ainda.</td></tr>'}</tbody></table></div></div>`,
         after(v) { $$('[data-p]', v).forEach(r => r.onclick = () => go('app/processo/' + r.dataset.p)); $('#ec').onclick = enviarCliente; }
       };
     },
     clientes() {
-      const lista = DB.processos.filter(p => p.imobiliaria);
+      const lista = meusClientes();
       return {
-        t: 'Meus clientes', s: 'Fase do crédito de cada cliente da imobiliária, sem precisar ligar para o correspondente.',
+        t: 'Meus clientes', s: 'Fase do crédito de cada cliente seu, sem precisar ligar para o correspondente.',
         a: `<button class="btn accent" id="ec">${ic('plus')} Enviar cliente</button>`,
         html: `<div class="tbl-wrap"><table><thead><tr><th>Cliente</th><th>Corretor</th><th>Banco</th><th>Fase</th><th>Andamento</th><th class="num">Pendências</th></tr></thead><tbody>
           ${lista.map(p => `<tr class="click" data-p="${p.id}"><td><b>${h(p.cliente)}</b><br><span class="muted" style="font-size:12px">#${p.id} · ${brl(p.financiamento)}</span></td><td>${h(p.corretor)}</td><td>${h(p.banco)}</td><td>${tagFase(p)}</td><td>${barra(progresso(p), p.fase >= 6 ? 'var(--ok)' : 'var(--navy2)')}</td><td class="num">${pendencias(p).length ? `<span class="tag warn">${pendencias(p).length}</span>` : '<span class="tag ok">ok</span>'}</td></tr>`).join('') || '<tr><td colspan="6" class="empty">Nenhum cliente ainda. Envie o primeiro pelo botão acima.</td></tr>'}</tbody></table></div>`,
@@ -657,7 +803,7 @@ const VIEWS = {
           });
           $('#ni').onclick = () => novo();
           if (preImovel) { const pre = preImovel; preImovel = null; novo(pre); }
-          $$('[data-i]', v).forEach(c => c.onclick = () => { const m = DB.imoveis.find(x => x.id === +c.dataset.i); formModal('Editar imóvel', campos(m), vals => { Object.assign(m, vals); save(); rerender(); }, [{ t: 'Excluir', cls: 'danger', fn: () => { if (confirm('Excluir este imóvel?')) { DB.imoveis = DB.imoveis.filter(x => x !== m); save(); closeModal(); rerender(); } } }]); });
+          $$('[data-i]', v).forEach(c => c.onclick = () => { const m = DB.imoveis.find(x => x.id === +c.dataset.i); formModal('Editar imóvel', campos(m), vals => { Object.assign(m, vals); save(); rerender(); }, [{ t: 'Excluir', cls: 'danger', fn: () => { if (confirm('Excluir este imóvel?')) { DB.imoveis.splice(DB.imoveis.indexOf(m), 1); save(); closeModal(); rerender(); } } }]); });
         }
       };
     },
@@ -668,18 +814,26 @@ const VIEWS = {
         t: 'Propostas', s: 'Proposta aceita vai direto para o correspondente abrir o processo de crédito.',
         a: `<button class="btn accent" id="np">${ic('plus')} Nova proposta</button>`,
         html: `<div class="tbl-wrap"><table><thead><tr><th>Cliente</th><th>Imóvel</th><th class="num">Valor</th><th>Pagamento</th><th>Data</th><th>Situação</th><th></th></tr></thead><tbody>
-          ${DB.propostas.slice().reverse().map(p => `<tr><td><b>${h(p.cliente)}</b><br><span class="muted" style="font-size:12px">${h(p.corretor)}</span></td><td>${h(p.imovel)}</td><td class="num">${brl(p.valor)}</td><td>${h(p.pagamento)}</td><td>${fdata(p.data)}</td><td><span class="tag ${cor[p.status] || ''}">${h(p.status)}</span></td>
-            <td class="num" style="white-space:nowrap">${p.status === 'Enviada' ? `<button class="btn ghost sm" data-ac="${p.id}">Aceita</button> <button class="btn ghost sm" data-rc="${p.id}">Recusada</button>` : p.status === 'Aceita' && /Financ/.test(p.pagamento) ? `<button class="btn sm" data-en="${p.id}">Enviar ao correspondente</button>` : ''}</td></tr>`).join('')}</tbody></table></div>`,
+          ${minhasPropostas().reverse().map(p => `<tr><td><b>${h(p.cliente)}</b><br><span class="muted" style="font-size:12px">${h(p.corretor)}</span></td><td>${h(p.imovel)}</td><td class="num">${brl(p.valor)}</td><td>${h(p.pagamento)}</td><td>${fdata(p.data)}</td><td><span class="tag ${cor[p.status] || ''}">${h(p.status)}</span></td>
+            <td class="num" style="white-space:nowrap">${p.status === 'Enviada' ? `<button class="btn ghost sm" data-ac="${p.id}">Aceita</button> <button class="btn ghost sm" data-rc="${p.id}">Recusada</button>` : p.status === 'Aceita' && /Financ/.test(p.pagamento) ? `<button class="btn sm" data-en="${p.id}">Enviar ao correspondente</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="7" class="empty">Nenhuma proposta ainda.</td></tr>'}</tbody></table></div>`,
         after(v) {
           const opImv = [...DB.imoveis.filter(m => m.status !== 'Vendido').map(m => m.titulo), ...listaReservas(false).map(r => r.e.nome + ' · ' + r.cod)];
           $('#np').onclick = () => formModal('Nova proposta', [{ k: 'cliente', l: 'Cliente', req: true }, { k: 'imovel', l: 'Imóvel', t: 'select', o: opImv }, { k: 'valor', l: 'Valor proposto (R$)', t: 'number', req: true, half: true }, { k: 'pagamento', l: 'Forma de pagamento', t: 'select', o: ['Financiamento MCMV', 'Financiamento SBPE', 'À vista', 'Consórcio'], half: true }], vals => { DB.propostas.push({ id: ++DB.seq.proposta, ...vals, status: 'Enviada', data: hoje(), corretor: SESS.nome }); save(); rerender(); });
           const get = id => DB.propostas.find(x => x.id === +id);
           $$('[data-ac]', v).forEach(b => b.onclick = () => { get(b.dataset.ac).status = 'Aceita'; save(); rerender(); });
           $$('[data-rc]', v).forEach(b => b.onclick = () => { get(b.dataset.rc).status = 'Recusada'; save(); rerender(); });
-          $$('[data-en]', v).forEach(b => b.onclick = () => {
-            const pr = get(b.dataset.en); const [emp, uni] = pr.imovel.split(' · ');
-            const p = novoProcesso({ cliente: pr.cliente, valorImovel: pr.valor, financiamento: Math.round(pr.valor * .8), modalidade: /MCMV/.test(pr.pagamento) ? 'MCMV Faixa 2' : 'SBPE', corretor: pr.corretor, empreendimento: uni ? emp : '', unidade: uni || '', origem: 'Enviado pela imobiliária (proposta aceita)' });
-            pr.status = 'No correspondente'; save(); toast('Processo #' + p.id + ' aberto no correspondente'); rerender();
+          $$('[data-en]', v).forEach(b => b.onclick = async () => {
+            const pr = get(b.dataset.en); if (!pr || pr.status !== 'Aceita') return;
+            b.disabled = true;
+            try {
+              const [emp, uni] = pr.imovel.split(' · '), im = DB.imoveis.find(m => m.titulo === pr.imovel) || {}, ed = uni && DB.empreendimentos.find(e => e.nome === emp);
+              const cid = im.cidade || (ed && ed.cidade) || '';
+              const p = novoProcesso({ cliente: pr.cliente, valorImovel: pr.valor, financiamento: Math.round(pr.valor * .8), modalidade: /MCMV/.test(pr.pagamento) ? 'MCMV Faixa 2' : 'SBPE', corretor: pr.corretor, empreendimento: uni ? emp : '', unidade: uni || '', cidade: cid.split(/[,/]/)[0].trim(), bairro: im.bairro || '', origem: 'Enviado pela imobiliária (proposta aceita)' });
+              const ok = await salvaAgora();
+              if (!DB.processos.includes(p)) return; /* o servidor recusou: a proposta continua como estava */
+              pr.status = 'No correspondente'; save(); const ok2 = await salvaAgora();
+              if (ok && ok2) toast('Processo #' + p.id + ' aberto no correspondente'); rerender();
+            } catch (e) { toast(e.message); b.disabled = false; }
           });
         }
       };
@@ -713,9 +867,9 @@ function abrirUnidade(e, cod) {
   const nomes = { disponivel: 'Disponível', reservado: 'Reservado', vendido: 'Vendido', bloqueado: 'Bloqueado' };
   const corpo = `<dl class="dl"><dt>Empreendimento</dt><dd>${h(e.nome)}</dd><dt>Unidade</dt><dd>${h(cod)}</dd><dt>Situação</dt><dd><span class="un s-${u.status}" style="display:inline-flex;width:auto;height:auto;padding:2px 10px">${nomes[u.status]}</span></dd>
     <dt>Preço</dt><dd>${pr.camp && pr.camp.desconto ? `<s class="muted">${brl(pr.cheio)}</s> ` : ''}<b>${brl(pr.final)}</b>${pr.camp && pr.camp.desconto ? ` <span class="tag acc">${pr.camp.desconto}% ${h(pr.camp.nome)}</span>` : ''}</dd>
-    ${u.cliente ? `<dt>Cliente</dt><dd>${h(u.cliente)}</dd>` : ''}${u.corretor ? `<dt>Corretor</dt><dd>${h(u.corretor)}</dd>` : ''}${u.ate ? `<dt>Reserva até</dt><dd>${fdata(u.ate)}</dd>` : ''}</dl>`;
-  const set = (st, extra = {}) => { e.unidades[cod] = { status: st, cliente: '', corretor: '', ate: '', ...extra }; save(); closeModal(); rerender(); };
-  const reservar = () => formModal('Reservar ' + cod, [{ k: 'cliente', l: 'Cliente', req: true }, { k: 'corretor', l: 'Corretor', v: SESS.perfil === 'imob' ? SESS.nome : '' }, { k: 'dias', l: 'Prazo da reserva (dias)', t: 'number', v: 2 }], vals => { set('reservado', { cliente: vals.cliente, corretor: vals.corretor, ate: addDias(hoje(), +vals.dias || 2) }); toast('Unidade ' + cod + ' reservada'); });
+    ${u.cliente && (SESS.admin || u.corretor === SESS.nome) ? `<dt>Cliente</dt><dd>${h(u.cliente)}</dd>` : ''}${u.corretor ? `<dt>Corretor</dt><dd>${h(u.corretor)}</dd>` : ''}${u.ate ? `<dt>Reserva até</dt><dd>${fdata(u.ate)}</dd>` : ''}</dl>`;
+  const set = async (st, extra = {}) => { e.unidades[cod] = { status: st, cliente: '', corretor: '', ate: '', ...extra }; save(); closeModal(); const ok = await salvaAgora(); if (SESS) rerender(); return ok; };
+  const reservar = () => formModal('Reservar ' + cod, [{ k: 'cliente', l: 'Cliente', req: true }, { k: 'dias', l: 'Prazo da reserva (dias)', t: 'number', v: 2 }], async vals => { if (await set('reservado', { cliente: vals.cliente, corretor: SESS.nome, ate: addDias(hoje(), +vals.dias || 2) })) toast('Unidade ' + cod + ' reservada'); });
   const bts = [];
   if (u.status === 'disponivel') bts.push({ t: ic('key') + ' Reservar', cls: 'accent', fn: reservar });
   if (cons) {
@@ -736,9 +890,10 @@ function telaReservas(todas) {
   };
 }
 function enviarCliente() {
-  formModal('Enviar cliente ao correspondente', [{ k: 'cliente', l: 'Cliente', req: true }, { k: 'cpf', l: 'CPF', half: true }, { k: 'telefone', l: 'Telefone', half: true }, { k: 'valorImovel', l: 'Valor do imóvel (R$)', t: 'number', half: true }, { k: 'renda', l: 'Renda familiar (R$)', t: 'number', half: true }, { k: 'modalidade', l: 'Modalidade', t: 'select', o: ['MCMV Faixa 1', 'MCMV Faixa 2', 'MCMV Faixa 3', 'Pró-Cotista', 'SBPE'] }], vals => {
+  formModal('Enviar cliente ao correspondente', [{ k: 'cliente', l: 'Cliente', req: true }, { k: 'cpf', l: 'CPF', half: true }, { k: 'telefone', l: 'Telefone', half: true }, { k: 'cidade', l: 'Cidade onde quer comprar', t: 'select', o: [['', 'Escolha'], ...Object.keys(CIDADES_MS)], req: true, half: true }, { k: 'bairro', l: 'Bairro desejado', req: true, half: true }, { k: 'valorImovel', l: 'Valor do imóvel (R$)', t: 'number', half: true }, { k: 'renda', l: 'Renda familiar (R$)', t: 'number', half: true }, { k: 'modalidade', l: 'Modalidade', t: 'select', o: ['MCMV Faixa 1', 'MCMV Faixa 2', 'MCMV Faixa 3', 'Pró-Cotista', 'SBPE'] }], async vals => {
     const p = novoProcesso({ ...vals, financiamento: Math.round((+vals.valorImovel || 0) * .8), corretor: SESS.nome, origem: 'Enviado pelo corretor ' + SESS.nome });
-    toast('Cliente enviado. Processo #' + p.id); go('app/processo/' + p.id);
+    const ok = await salvaAgora(); if (!DB.processos.includes(p)) return false;
+    if (ok) toast('Cliente enviado. Processo #' + p.id); go('app/processo/' + p.id);
   });
 }
 function parcelaEstimada(pv, taxa = 9.5, n = 360) { const i = Math.pow(1 + taxa / 100, 1 / 12) - 1; return pv * i / (1 - Math.pow(1 + i, -n)); }
@@ -747,7 +902,12 @@ function parcelaEstimada(pv, taxa = 9.5, n = 360) { const i = Math.pow(1 + taxa 
 async function inicia() {
   app.innerHTML = `<div class="gate dots"><div class="gate-box entrada"><div class="logo-grande">${logo(84)}</div><p class="muted" style="text-align:center">Carregando...</p></div></div>`;
   try { const { data } = await SB.auth.getSession(); if (data.session) await carrega(); }
-  catch (e) { try { await SB.auth.signOut({ scope: 'local' }); } catch (x) { } SESS = null; }
+  catch (e) {
+    if (FIM[e.message]) { encerra(FIM[e.message]); return; }
+    SESS = null;
+    app.innerHTML = `<div class="gate dots"><div class="gate-box entrada"><div class="logo-grande">${logo(84)}</div><p style="text-align:center">Não consegui carregar seus dados. Confira a internet e tente de novo.</p><button class="btn full accent" id="denovo">Tentar de novo</button></div></div>`;
+    $('#denovo').onclick = inicia; return;
+  }
   aplicaMarca(); route();
 }
 /* divisória arrastável entre as duas colunas (mapa, apurador e telas em 2 colunas) */

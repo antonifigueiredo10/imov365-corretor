@@ -192,7 +192,7 @@ td.num,th.num{text-align:right}
 .modal .mh h3{margin:0;font-size:16px}
 .modal .mh button{margin-left:auto;background:none;border:0;font-size:22px;cursor:pointer;color:var(--muted);line-height:1}
 .modal .mb{padding:18px 20px}
-.modal .mf{display:flex;gap:8px;justify-content:flex-end;padding:14px 20px;border-top:1px solid var(--line)}
+.modal .mf{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;padding:14px 20px;border-top:1px solid var(--line)}
 .frow{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}
 .toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:var(--navy);color:#fff;padding:10px 16px;border-radius:10px;z-index:80;box-shadow:var(--sh);font-weight:500}
 
@@ -383,6 +383,9 @@ td.num,th.num{text-align:right}
 .s-feito p{color:var(--s-mut);line-height:1.6;margin:12px auto 26px!important;max-width:420px}
 .s-feito-acts{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
 /* ===== só do app do corretor ===== */
+.modal .mf .btn{white-space:normal}
+.msem{padding:0 16px;font-size:13px;color:var(--muted)} .msem:not(:empty){padding-bottom:10px}
+#semrede{position:fixed;left:0;right:0;top:0;z-index:1500;background:var(--bad);color:#fff;text-align:center;padding:10px 16px;font-size:14px;font-weight:600}
 .ent{display:grid;grid-template-columns:minmax(0,1.05fr) minmax(0,1fr);min-height:100vh}
 .ent-lado{background:var(--navy);color:#fff;padding:44px 56px;display:flex;flex-direction:column;gap:72px}
 .ent-lado>svg{align-self:flex-start;width:auto}
@@ -408,6 +411,7 @@ a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-off
   .s-form-card{padding:24px 18px}
   .view{padding-bottom:96px}
   .side{z-index:1200;padding-bottom:84px}
+  .side.open~.main .view,.side.open~.main .top{pointer-events:none}
   .barra{position:fixed;left:0;right:0;bottom:0;z-index:1100;display:grid;grid-template-columns:repeat(5,1fr);background:#fff;border-top:1px solid var(--line);padding:6px 4px calc(6px + env(safe-area-inset-bottom))}
   .barra a,.barra button{display:flex;flex-direction:column;align-items:center;gap:3px;padding:6px 2px;min-height:46px;font-size:11px;font-weight:600;color:var(--muted);text-decoration:none;background:none;border:0;cursor:pointer}
   .barra .on{color:var(--accent)}
